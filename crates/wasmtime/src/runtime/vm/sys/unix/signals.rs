@@ -185,6 +185,7 @@ unsafe extern "C" fn trap_handler(
                 }
                 true
             }
+            #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
             TrapTest::Retry(handler) => {
                 unsafe {
                     store_retry_in_ucontext(context, &handler);
@@ -372,6 +373,7 @@ unsafe fn get_trap_registers(cx: *mut libc::c_void, _signum: libc::c_int) -> Tra
 
 /// [wasmfx] Like `store_handler_in_ucontext`, but only rewrites pc, sp and
 /// fp, so argument registers survive. Prototype: x86_64 Linux only.
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 unsafe fn store_retry_in_ucontext(cx: *mut libc::c_void, handler: &Handler) {
     let cx = unsafe { cx.cast::<libc::ucontext_t>().as_mut().unwrap() };
     cx.uc_mcontext.gregs[libc::REG_RIP as usize] = handler.pc as _;

@@ -292,7 +292,7 @@ impl Config {
             async_stack_zeroing: false,
             stack_switching_reserve_size: 64 << 20,
             stack_switching_growth_step: 64 << 10,
-            stack_switching_growth_doubling: false,
+            stack_switching_growth_doubling: true,
             #[cfg(feature = "async")]
             stack_creator: None,
             module_version: ModuleVersionStrategy::default(),
@@ -1006,7 +1006,7 @@ impl Config {
     /// [wasmfx] Grow by the amount already committed (doubling) instead of
     /// by a fixed step. `stack_switching_growth_step` is then the minimum.
     ///
-    /// By default this option is false.
+    /// By default this option is true.
     pub fn stack_switching_growth_doubling(&mut self, enable: bool) -> &mut Self {
         self.stack_switching_growth_doubling = enable;
         self

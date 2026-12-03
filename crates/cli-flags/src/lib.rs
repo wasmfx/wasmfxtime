@@ -429,7 +429,7 @@ wasmtime_option_group! {
         /// time it overflows. (default: 64 KiB)
         pub stack_switching_growth_step: Option<usize>,
         /// [wasmfx] Grow continuation stacks by doubling instead of a fixed
-        /// step. (default: false)
+        /// step. (default: true)
         pub stack_switching_growth_doubling: Option<bool>,
         /// Allow unknown exports when running commands.
         pub unknown_exports_allow: Option<bool>,

@@ -72,7 +72,7 @@ cfg_select! {
 // With several engines in one process, the last to create a stack wins.
 use core::sync::atomic::{AtomicBool, AtomicUsize, Ordering::Relaxed};
 static WASMFX_GROW_STEP: AtomicUsize = AtomicUsize::new(64 << 10);
-static WASMFX_GROW_DOUBLING: AtomicBool = AtomicBool::new(false);
+static WASMFX_GROW_DOUBLING: AtomicBool = AtomicBool::new(true);
 static WASMFX_GROWTHS: AtomicUsize = AtomicUsize::new(0);
 static WASMFX_GROWN_BYTES: AtomicUsize = AtomicUsize::new(0);
 

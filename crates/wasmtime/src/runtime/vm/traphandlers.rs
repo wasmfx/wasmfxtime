@@ -34,10 +34,6 @@ use core::num::NonZeroU32;
 use core::ptr::{self, NonNull};
 use wasmtime_unwinder::Handler;
 
-/// [wasmfx] Number of stack-overflow traps seen by the signal handler.
-pub static STACK_OVERFLOW_TRAPS: core::sync::atomic::AtomicUsize =
-    core::sync::atomic::AtomicUsize::new(0);
-
 /// [wasmfx] Debug messages from the overflow/growth path. Compiled out unless
 /// the engine is built with `WASMFX_DEBUG=1 cargo build ...`, so a normal
 /// build pays nothing (important for benchmarking the growth path).    
@@ -89,6 +85,7 @@ pub(crate) enum TrapTest {
     Trap(Handler),
     /// [wasmfx] Resume at the given pc/sp/fp, leaving every other register
     /// untouched. Used to restart a function after growing its stack.
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
     Retry(Handler),
 }
 
@@ -1183,12 +1180,11 @@ impl CallThreadState {
 
         // [wasmfx] Stack-overflow hook. On a continuation, try to grow by
         // lowering the stack limit, then restart the overflowing function.
-        #[cfg(all(has_native_signals, unix, not(miri)))]
+        #[cfg(all(has_native_signals, target_os = "linux", target_arch = "x86_64", not(miri)))]
         if matches!(
             trap,
             wasmtime_environ::CompiledTrap::Normal(wasmtime_environ::Trap::StackOverflow)
         ) {
-            STACK_OVERFLOW_TRAPS.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
             if let Some(retry) =
                 unsafe { self.wasmfx_try_grow(&code, text_offset, regs.pc, regs.fp) }
             {
@@ -1683,7 +1679,7 @@ pub(crate) mod tls {
 }
 
 // [wasmfx] Growable continuation stacks (prototype, x86_64 Linux only).
-#[cfg(all(has_native_signals, unix, not(miri)))]
+#[cfg(all(has_native_signals, target_os = "linux", target_arch = "x86_64", not(miri)))]
 impl CallThreadState {
     /// Space always left free at the bottom of the stack for host code.
     const WASMFX_HOST_HEADROOM: usize = 64 * 1024;
