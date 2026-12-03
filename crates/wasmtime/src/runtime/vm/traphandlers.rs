@@ -1685,8 +1685,6 @@ pub(crate) mod tls {
 // [wasmfx] Growable continuation stacks (prototype, x86_64 Linux only).
 #[cfg(all(has_native_signals, unix, not(miri)))]
 impl CallThreadState {
-    /// How far to lower the stack limit on each overflow.
-    const WASMFX_GROW_STEP: usize = 64 * 1024;
     /// Space always left free at the bottom of the stack for host code.
     const WASMFX_HOST_HEADROOM: usize = 64 * 1024;
 
@@ -1731,7 +1729,8 @@ impl CallThreadState {
             if old_limit <= floor {
                 return None; // no room left: a real overflow
             }
-            let new_limit = old_limit.saturating_sub(Self::WASMFX_GROW_STEP).max(floor);
+            let step = crate::vm::VMContinuationStack::wasmfx_grow_step(range.end - old_limit);
+            let new_limit = old_limit.saturating_sub(step).max(floor);
             // [wasmfx] Real growth: make the newly allowed region usable
             // *before* moving the limit into it. Host code may run up to
             // HOST_HEADROOM below the limit, so open that too.
@@ -1750,7 +1749,8 @@ impl CallThreadState {
             }
             *(*vsc).stack_limit.get() = new_limit; // the live limit the prologue reads
             (*contref).common_stack_information.limits.stack_limit = new_limit; // saved copy
-
+            
+            crate::vm::VMContinuationStack::wasmfx_record_growth(old_limit - new_limit);
             wasmfx_log(b"[wasmfx] grew continuation stack limit, retrying\n");
 
             // 4. Undo `push rbp; mov rbp, rsp` and restart the function.

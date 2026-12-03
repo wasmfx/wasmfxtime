@@ -168,7 +168,14 @@ pub struct VMContinuationStack {
 }
 
 impl VMContinuationStack {
+    /// A fixed-size stack, as upstream: `size` usable bytes plus a guard page.
     pub fn new(size: usize) -> io::Result<Self> {
+        Self::new_growable(size, 0)
+    }
+
+    /// [wasmfx] A stack that reserves `reserve` bytes of address space (at
+    /// least `size` + guard page), of which only the top `size` are usable.
+    pub fn new_growable(size: usize, reserve: usize) -> io::Result<Self> {
         // Round up our stack size request to the nearest multiple of the
         // page size.
         let page_size = host_page_size();
@@ -179,11 +186,11 @@ impl VMContinuationStack {
         };
 
         unsafe {
-            // [wasmfx] Reserve a large region up front, but only make the top
+            // [wasmfx] Reserve `reserve` bytes up front, but only make the top
             // `size` bytes usable. Everything below stays PROT_NONE until the
-            // stack grows into it. Reservation size is a tunable.
-            const WASMFX_STACK_RESERVE: usize = 64 << 20; // 64 MiB
-            let mmap_len = core::cmp::max(WASMFX_STACK_RESERVE, size + page_size);
+            // stack grows into it. `reserve` <= size + page = upstream layout.
+            let mmap_len = core::cmp::max(reserve, size + page_size);
+            let growable = mmap_len > size + page_size;
 
             #[cfg(asan)]
             if let Some((base, len)) = {
@@ -220,7 +227,9 @@ impl VMContinuationStack {
             // built without THP. Set on the whole region before mprotect
             // splits it, so every part inherits the flag.
             #[cfg(target_os = "linux")]
-            let _ = rustix::mm::madvise(mmap, mmap_len, rustix::mm::Advice::LinuxNoHugepage);
+            if growable {
+                let _ = rustix::mm::madvise(mmap, mmap_len, rustix::mm::Advice::LinuxNoHugepage);
+            }
 
             rustix::mm::mprotect(
                 mmap.cast::<u8>().add(mmap_len - size).cast(), // [wasmfx] top `size` bytes only

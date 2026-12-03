@@ -174,6 +174,10 @@ pub struct Config {
     pub(crate) native_unwind_info: Option<bool>,
     pub(crate) async_stack_size: usize,
     pub(crate) async_stack_zeroing: bool,
+    /// [wasmfx] Growable continuation stacks.
+    pub(crate) stack_switching_reserve_size: usize,
+    pub(crate) stack_switching_growth_step: usize,
+    pub(crate) stack_switching_growth_doubling: bool,
     #[cfg(feature = "async")]
     pub(crate) stack_creator: Option<Arc<dyn RuntimeFiberStackCreator>>,
     pub(crate) module_version: ModuleVersionStrategy,
@@ -286,6 +290,9 @@ impl Config {
             disabled_features: WasmFeatures::empty(),
             async_stack_size: 2 << 20,
             async_stack_zeroing: false,
+            stack_switching_reserve_size: 64 << 20,
+            stack_switching_growth_step: 64 << 10,
+            stack_switching_growth_doubling: false,
             #[cfg(feature = "async")]
             stack_creator: None,
             module_version: ModuleVersionStrategy::default(),
@@ -971,6 +978,37 @@ impl Config {
     /// smaller than the [`Config::max_wasm_stack`] option.
     pub fn async_stack_size(&mut self, size: usize) -> &mut Self {
         self.async_stack_size = size;
+        self
+    }
+
+
+    /// [wasmfx] Address space, in bytes, to reserve for each on-demand
+    /// continuation stack so that it can grow in place. Only the top
+    /// `async_stack_size` bytes are usable at first; the rest is committed
+    /// on overflow. A value no larger than `async_stack_size` disables
+    /// growth. Stacks from the pooling allocator never grow.
+    ///
+    /// By default this option is 64 MiB.
+    pub fn stack_switching_reserve_size(&mut self, size: usize) -> &mut Self {
+        self.stack_switching_reserve_size = size;
+        self
+    }
+
+    /// [wasmfx] How much, in bytes, a growable continuation stack grows by
+    /// each time it overflows. Rounded up to the host page size.
+    ///
+    /// By default this option is 64 KiB.
+    pub fn stack_switching_growth_step(&mut self, step: usize) -> &mut Self {
+        self.stack_switching_growth_step = step;
+        self
+    }
+
+    /// [wasmfx] Grow by the amount already committed (doubling) instead of
+    /// by a fixed step. `stack_switching_growth_step` is then the minimum.
+    ///
+    /// By default this option is false.
+    pub fn stack_switching_growth_doubling(&mut self, enable: bool) -> &mut Self {
+        self.stack_switching_growth_doubling = enable;
         self
     }
 
