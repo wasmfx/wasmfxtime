@@ -1747,6 +1747,21 @@ impl CallThreadState {
                 wasmfx_log(b"[wasmfx] mprotect failed, cannot grow\n");
                 return None;
             }
+            // [wasmfx] Let large growth chunks use transparent huge pages. The
+            // whole reservation starts MADV_NOHUGEPAGE so that small stacks stay
+            // on 4 KiB pages, but a deep stack on 4 KiB pages pays ~512x more
+            // page faults and TLB misses than one on 2 MiB pages: measured, that
+            // was the entire gap to a preallocated stack (57 vs 31 ms at 128 MB).
+            // Only whole, aligned 2 MiB blocks inside the new chunk qualify, so
+            // this only triggers for big steps (e.g. doubling). Best effort.
+            {
+                const HUGE: usize = 2 << 20;
+                let lo = (commit_from + HUGE - 1) & !(HUGE - 1);
+                let hi = old_limit & !(HUGE - 1);
+                if hi > lo {
+                    libc::madvise(lo as *mut libc::c_void, hi - lo, libc::MADV_HUGEPAGE);
+                }
+            }
             *(*vsc).stack_limit.get() = new_limit; // the live limit the prologue reads
             (*contref).common_stack_information.limits.stack_limit = new_limit; // saved copy
             
