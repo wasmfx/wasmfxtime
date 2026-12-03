@@ -2461,11 +2461,21 @@ at https://bytecodealliance.org/security.
                 }
             }
             crate::config::InstanceAllocationStrategy::OnDemand => {
-                crate::vm::VMContinuationStack::new(stack_size)?
+                crate::vm::VMContinuationStack::new_growable(
+                    stack_size,
+                    self.engine().config().stack_switching_reserve_size,
+                    self.engine().config().stack_switching_growth_step,
+                    self.engine().config().stack_switching_growth_doubling,
+                )?
             }
         };
         #[cfg(not(feature = "wasmfx-stack-pooling"))]
-        let stack = crate::vm::VMContinuationStack::new(stack_size)?;
+        let stack = crate::vm::VMContinuationStack::new_growable(
+            stack_size,
+            self.engine().config().stack_switching_reserve_size,
+            self.engine().config().stack_switching_growth_step,
+            self.engine().config().stack_switching_growth_doubling,
+        )?;
         #[cfg(asan)]
         {
             let asan_range = stack
@@ -2785,9 +2795,16 @@ impl<T> Drop for Store<T> {
 
 impl Drop for StoreOpaque {
     fn drop(&mut self) {
+
+        // [wasmfx] Growth statistics for benchmarking: set WASMFX_STATS=1.
+        #[cfg(feature = "std")]
+        if std::env::var_os("WASMFX_STATS").is_some() {
+            let (growths, bytes) = crate::vm::VMContinuationStack::wasmfx_growth_stats();
+            eprintln!("[wasmfx-stats] growths={growths} grown_bytes={bytes}");
+        }
+
         // NB it's important that this destructor does not access `self.data`.
         // That is deallocated by `Drop for Store<T>` above.
-
         unsafe {
             let allocator = self.engine.allocator();
             let ondemand = OnDemandInstanceAllocator::default();

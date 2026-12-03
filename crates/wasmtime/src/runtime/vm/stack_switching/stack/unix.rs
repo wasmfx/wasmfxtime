@@ -168,7 +168,14 @@ pub struct VMContinuationStack {
 }
 
 impl VMContinuationStack {
+    /// A fixed-size stack, as upstream: `size` usable bytes plus a guard page.
     pub fn new(size: usize) -> io::Result<Self> {
+        Self::new_growable(size, 0)
+    }
+
+    /// [wasmfx] A stack that reserves `reserve` bytes of address space (at
+    /// least `size` + guard page), of which only the top `size` are usable.
+    pub fn new_growable(size: usize, reserve: usize) -> io::Result<Self> {
         // Round up our stack size request to the nearest multiple of the
         // page size.
         let page_size = host_page_size();
@@ -179,8 +186,11 @@ impl VMContinuationStack {
         };
 
         unsafe {
-            // Add in one page for a guard page and then ask for some memory.
-            let mmap_len = size + page_size;
+            // [wasmfx] Reserve `reserve` bytes up front, but only make the top
+            // `size` bytes usable. Everything below stays PROT_NONE until the
+            // stack grows into it. `reserve` <= size + page = upstream layout.
+            let mmap_len = core::cmp::max(reserve, size + page_size);
+            let growable = mmap_len > size + page_size;
 
             #[cfg(asan)]
             if let Some((base, len)) = {
@@ -207,8 +217,22 @@ impl VMContinuationStack {
                 rustix::mm::MapFlags::PRIVATE,
             )?;
 
+
+            // [wasmfx] No transparent huge pages for continuation stacks. The
+            // 64 MiB reservation comes back 2 MiB-aligned, so with THP=always
+            // the kernel backs the usable top 2 MiB with a single huge page on
+            // first touch: ~2 MiB RSS plus a 2 MiB zeroing per continuation
+            // (measured: 2.7x slower creation, 1.7 GB vs 60 MB RSS for 10k
+            // live continuations). Best effort: harmlessly fails on kernels
+            // built without THP. Set on the whole region before mprotect
+            // splits it, so every part inherits the flag.
+            #[cfg(target_os = "linux")]
+            if growable {
+                let _ = rustix::mm::madvise(mmap, mmap_len, rustix::mm::Advice::LinuxNoHugepage);
+            }
+
             rustix::mm::mprotect(
-                mmap.cast::<u8>().add(page_size).cast(),
+                mmap.cast::<u8>().add(mmap_len - size).cast(), // [wasmfx] top `size` bytes only
                 size,
                 rustix::mm::MprotectFlags::READ | rustix::mm::MprotectFlags::WRITE,
             )?;

@@ -421,6 +421,16 @@ wasmtime_option_group! {
         /// Configures whether or not stacks used for async futures are zeroed
         /// before (re)use as a defense-in-depth mechanism. (default: false)
         pub async_stack_zeroing: Option<bool>,
+        /// [wasmfx] Address space, in bytes, reserved per on-demand
+        /// continuation stack so it can grow in place; a value no larger
+        /// than `async-stack-size` disables growth. (default: 64 MiB)
+        pub stack_switching_reserve_size: Option<usize>,
+        /// [wasmfx] How much, in bytes, a continuation stack grows by each
+        /// time it overflows. (default: 64 KiB)
+        pub stack_switching_growth_step: Option<usize>,
+        /// [wasmfx] Grow continuation stacks by doubling instead of a fixed
+        /// step. (default: true)
+        pub stack_switching_growth_doubling: Option<bool>,
         /// Allow unknown exports when running commands.
         pub unknown_exports_allow: Option<bool>,
         /// Allow the main module to import unknown functions, using an
@@ -1324,6 +1334,19 @@ impl CommonOptions {
             }
         }
 
+        #[cfg(feature = "stack-switching")]
+        {
+            if let Some(size) = self.wasm.stack_switching_reserve_size {
+                config.stack_switching_reserve_size(size);
+            }
+            if let Some(step) = self.wasm.stack_switching_growth_step {
+                config.stack_switching_growth_step(step);
+            }
+            if let Some(enable) = self.wasm.stack_switching_growth_doubling {
+                config.stack_switching_growth_doubling(enable);
+            }
+        }
+
         match_feature! {
             ["pooling-allocator" : self.opts.pooling_allocator.or(pooling_allocator_default)]
             enable => {
@@ -1695,6 +1718,9 @@ impl CommonOptions {
             wasm: WasmOptions {
                 async_stack_size: Some(engine.get_async_stack_size()),
                 async_stack_zeroing: Some(engine.get_async_stack_zeroing()),
+                stack_switching_reserve_size: None,
+                stack_switching_growth_step: None,
+                stack_switching_growth_doubling: None,
                 branch_hinting: Some(engine.get_wasm_branch_hinting()),
                 compact_imports: Some(features.contains(WasmFeatures::COMPACT_IMPORTS)),
                 bulk_memory: Some(features.contains(WasmFeatures::BULK_MEMORY)),

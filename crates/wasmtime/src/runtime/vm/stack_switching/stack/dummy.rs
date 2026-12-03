@@ -19,6 +19,10 @@ impl VMContinuationStack {
         crate::bail!("Stack switching disabled or not implemented on this platform")
     }
 
+    pub fn new_growable(size: usize, _reserve: usize) -> Result<Self> {
+        Self::new(size)
+    }
+
     pub fn unallocated() -> Self {
         panic!("Stack switching disabled or not implemented on this platform")
     }

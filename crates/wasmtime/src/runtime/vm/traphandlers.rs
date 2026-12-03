@@ -34,6 +34,18 @@ use core::num::NonZeroU32;
 use core::ptr::{self, NonNull};
 use wasmtime_unwinder::Handler;
 
+/// [wasmfx] Debug messages from the overflow/growth path. Compiled out unless
+/// the engine is built with `WASMFX_DEBUG=1 cargo build ...`, so a normal
+/// build pays nothing (important for benchmarking the growth path).    
+const WASMFX_DEBUG: bool = option_env!("WASMFX_DEBUG").is_some();
+
+#[inline(always)]
+fn wasmfx_log(msg: &[u8]) {
+    if WASMFX_DEBUG {
+        unsafe { libc::write(2, msg.as_ptr().cast(), msg.len()) };
+    }
+}
+
 #[cfg(feature = "debug")]
 pub(crate) use self::backtrace::Activation;
 pub use self::backtrace::Backtrace;
@@ -71,6 +83,10 @@ pub(crate) enum TrapTest {
     HandledByEmbedder,
     /// This is a wasm trap, it needs to be handled.
     Trap(Handler),
+    /// [wasmfx] Resume at the given pc/sp/fp, leaving every other register
+    /// untouched. Used to restart a function after growing its stack.
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    Retry(Handler),
 }
 
 fn lazy_per_thread_init() {
@@ -1118,6 +1134,42 @@ impl CallThreadState {
             return TrapTest::NotWasm;
         };
 
+        // [wasmfx] Guard-page detection. range() includes the guard page,
+        // which is the lowest host page of the mapping (mmap-allocated stacks
+        // only). A fault there is a continuation stack overflow that bypassed
+        // the prologue check: turn it into a StackOverflow trap.
+        #[cfg(all(has_native_signals, unix, not(miri)))]
+        {
+            use crate::runtime::vm::stack_switching::VMStackChain;
+            let guard = unsafe {
+                let vsc = self.vm_store_context.get().as_ptr();
+                match &*(*vsc).stack_chain.get() {
+                    VMStackChain::Continuation(c) => {
+                        let stack = (*c.as_ptr()).fiber_stack();
+                        if stack.is_from_raw_parts() {
+                            None
+                        } else {
+                            stack.range().map(|r| {
+                                r.start..r.start + crate::runtime::vm::host_page_size()
+                            })
+                        }
+                    }
+                    _ => None,
+                }
+            };
+            if let (Some(addr), Some(guard)) = (faulting_addr, guard) {
+                if guard.contains(&addr) {
+                    wasmfx_log(b"[wasmfx] SIGSEGV in CONTINUATION guard page -> StackOverflow\n");
+                    self.set_jit_trap(
+                        regs,
+                        None,
+                        wasmtime_environ::CompiledTrap::Normal(wasmtime_environ::Trap::StackOverflow),
+                    );
+                    return TrapTest::Trap(self.entry_trap_handler());
+                }
+            }
+        }
+
         // If the fault was at a location that was not marked as potentially
         // trapping, then that's a bug in Cranelift/Winch/etc. Don't try to
         // catch the trap and pretend this isn't wasm so the program likely
@@ -1125,6 +1177,21 @@ impl CallThreadState {
         let Some(trap) = code.lookup_trap_code(text_offset) else {
             return TrapTest::NotWasm;
         };
+
+        // [wasmfx] Stack-overflow hook. On a continuation, try to grow by
+        // lowering the stack limit, then restart the overflowing function.
+        #[cfg(all(has_native_signals, target_os = "linux", target_arch = "x86_64", not(miri)))]
+        if matches!(
+            trap,
+            wasmtime_environ::CompiledTrap::Normal(wasmtime_environ::Trap::StackOverflow)
+        ) {
+            if let Some(retry) =
+                unsafe { self.wasmfx_try_grow(&code, text_offset, regs.pc, regs.fp) }
+            {
+                return TrapTest::Retry(retry);
+            }
+            wasmfx_log(b"[wasmfx] stack overflow: cannot grow, trapping\n");
+        }
 
         // If all that passed then this is indeed a wasm trap, so return the
         // `Handler` setup in the original wasm frame.
@@ -1608,5 +1675,98 @@ pub(crate) mod tls {
     pub fn with<R>(closure: impl FnOnce(Option<&CallThreadState>) -> R) -> R {
         let p = raw::get();
         unsafe { closure(if p.is_null() { None } else { Some(&*p) }) }
+    }
+}
+
+// [wasmfx] Growable continuation stacks (prototype, x86_64 Linux only).
+#[cfg(all(has_native_signals, target_os = "linux", target_arch = "x86_64", not(miri)))]
+impl CallThreadState {
+    /// Space always left free at the bottom of the stack for host code.
+    const WASMFX_HOST_HEADROOM: usize = 64 * 1024;
+
+    unsafe fn wasmfx_try_grow(
+        &self,
+        code: &crate::code_memory::CodeMemory,
+        text_offset: usize,
+        pc: usize,
+        fp: usize,
+    ) -> Option<Handler> {
+        use crate::runtime::vm::stack_switching::VMStackChain;
+        unsafe {
+            let vsc = self.vm_store_context.get().as_ptr();
+
+            // 1. Only continuation stacks grow.
+            let contref = match &*(*vsc).stack_chain.get() {
+                VMStackChain::Continuation(c) => c.as_ptr(),
+                _ => return None,
+            };
+            let stack = (*contref).fiber_stack();
+            if stack.is_from_raw_parts() {
+                return None;
+            }
+            let range = stack.range()?;
+
+            // 2. Find the start of the overflowing function. Check it begins
+            //    with `push rbp` (0x55), the prologue shape we rely on.
+            let table = code.func_table()?;
+            let key = table.func_by_text_offset(u32::try_from(text_offset).ok()?)?;
+            let loc = table.func_loc(key)?;
+            let func_start = pc - text_offset + loc.start as usize;
+            if *(func_start as *const u8) != 0x55 {
+                wasmfx_log(b"[wasmfx] function start does not look like push rbp\n");
+                return None;
+            }
+
+            // 3. Lower the limit by one step, never below the floor
+            //    (guard page + headroom for host code).
+            let floor =
+                range.start + crate::runtime::vm::host_page_size() + Self::WASMFX_HOST_HEADROOM;
+            let old_limit = *(*vsc).stack_limit.get();
+            if old_limit <= floor {
+                return None; // no room left: a real overflow
+            }
+            let step = crate::vm::VMContinuationStack::wasmfx_grow_step(range.end - old_limit);
+            let new_limit = old_limit.saturating_sub(step).max(floor);
+            // [wasmfx] Real growth: make the newly allowed region usable
+            // *before* moving the limit into it. Host code may run up to
+            // HOST_HEADROOM below the limit, so open that too.
+            // Everything from old_limit - HEADROOM upward is already usable
+            // (initial 2 MiB, or a previous growth), so this covers the gap.
+            let page = crate::runtime::vm::host_page_size();
+            let commit_from = (new_limit - Self::WASMFX_HOST_HEADROOM) & !(page - 1);
+            if libc::mprotect(
+                commit_from as *mut libc::c_void,
+                old_limit - commit_from,
+                libc::PROT_READ | libc::PROT_WRITE,
+            ) != 0
+            {
+                wasmfx_log(b"[wasmfx] mprotect failed, cannot grow\n");
+                return None;
+            }
+            // [wasmfx] Let large growth chunks use transparent huge pages. The
+            // whole reservation starts MADV_NOHUGEPAGE so that small stacks stay
+            // on 4 KiB pages, but a deep stack on 4 KiB pages pays ~512x more
+            // page faults and TLB misses than one on 2 MiB pages: measured, that
+            // was the entire gap to a preallocated stack (57 vs 31 ms at 128 MB).
+            // Only whole, aligned 2 MiB blocks inside the new chunk qualify, so
+            // this only triggers for big steps (e.g. doubling). Best effort.
+            {
+                const HUGE: usize = 2 << 20;
+                let lo = (commit_from + HUGE - 1) & !(HUGE - 1);
+                let hi = old_limit & !(HUGE - 1);
+                if hi > lo {
+                    libc::madvise(lo as *mut libc::c_void, hi - lo, libc::MADV_HUGEPAGE);
+                }
+            }
+            *(*vsc).stack_limit.get() = new_limit; // the live limit the prologue reads
+            (*contref).common_stack_information.limits.stack_limit = new_limit; // saved copy
+            
+            crate::vm::VMContinuationStack::wasmfx_record_growth(old_limit - new_limit);
+            wasmfx_log(b"[wasmfx] grew continuation stack limit, retrying\n");
+
+            // 4. Undo `push rbp; mov rbp, rsp` and restart the function.
+            let saved_fp = *(fp as *const usize);
+            Some(Handler { pc: func_start, sp: fp + 8, fp: saved_fp })
+        }
     }
 }
