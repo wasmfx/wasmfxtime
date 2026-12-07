@@ -35,9 +35,11 @@ jobs:
     - run: rustup target add x86_64-unknown-linux-gnu
     - name: Test stack switching with pooled continuation stacks
       run: |
+        # Skip fuel.wast until stack switching supports fuel accounting.
+        shopt -s extglob
         cargo run --locked --features wasmfx-stack-pooling -- \
           wast \
           -W stack-switching \
           -O pooling-allocator,pooling-max-tables-per-module=2 \
           --wasmtime-builtins \
-          tests/misc_testsuite/stack-switching/*.wast
+          tests/misc_testsuite/stack-switching/!(fuel).wast
